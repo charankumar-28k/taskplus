@@ -5,7 +5,6 @@
 //     error logger plugins, and sandbox detection (port/host/strictPort).
 // You can pass additional config via defineConfig({ vite: { ... }, etc... }) if needed.
 import { defineConfig } from "@lovable.dev/vite-tanstack-config";
-import path from "node:path";
 import { loadEnv } from "vite";
 
 const env = loadEnv("development", process.cwd(), "");
@@ -18,14 +17,6 @@ export default defineConfig({
     server: { entry: "server" },
   },
   vite: {
-    resolve: {
-      alias: {
-        // Firebase v12 uses AsyncLocalStorage (a Node.js API) at module level.
-        // Stub it out with a browser-safe implementation so the client bundle doesn't crash.
-        "node:async_hooks": path.resolve("./src/stubs/async-hooks.ts"),
-        async_hooks: path.resolve("./src/stubs/async-hooks.ts"),
-      },
-    },
     server: {
       proxy: {
         "/api/groq": {
