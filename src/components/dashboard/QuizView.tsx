@@ -594,30 +594,35 @@ const CATEGORY_META: {
 ];
 
 // ── Groq LLM fetch ────────────────────────────────────────────────────────────
+const GROQ_KEY = import.meta.env.VITE_GROQ_API_KEY as string;
+
 async function fetchLLMQuestions(topic: string): Promise<Q[]> {
-  const res = await fetch("/api/groq/openai/v1/chat/completions", {
+  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${GROQ_KEY}`,
+    },
     body: JSON.stringify({
-      model: "openai/gpt-oss-20b",
+      model: "llama3-8b-8192",
       messages: [
         {
           role: "user",
-          content: `Generate exactly 10 multiple choice quiz questions about "${topic}".
-Return ONLY a valid JSON array, no explanation, no markdown:
-[{"q":"question text","opts":["A","B","C","D"],"a":0}]
-where "a" is the 0-based index of the correct answer. Each question must have exactly 4 options.`,
+          content: `Generate exactly 10 multiple choice quiz questions about "${topic}". Return ONLY a valid JSON array with no explanation, no markdown, no code block. Format: [{"q":"question","opts":["A","B","C","D"],"a":0}] where "a" is the 0-based index of the correct answer. Each question must have exactly 4 options.`,
         },
       ],
       temperature: 0.7,
       max_tokens: 2048,
     }),
   });
-  if (!res.ok) throw new Error("Groq API error");
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: { message?: string } }).error?.message ?? "Groq API error");
+  }
   const data = await res.json();
   const text: string = data.choices?.[0]?.message?.content ?? "";
   const match = text.match(/\[[\s\S]*\]/);
-  if (!match) throw new Error("Invalid response");
+  if (!match) throw new Error("Could not parse questions from AI response");
   return JSON.parse(match[0]) as Q[];
 }
 
