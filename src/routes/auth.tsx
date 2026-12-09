@@ -60,14 +60,20 @@ function AuthPage() {
         toast.success("Welcome back!");
         navigate({ to: "/" });
       } else if (mode === "signup") {
-        const { error } = await supabase.auth.signUp({
+        const { data: signUpData, error } = await supabase.auth.signUp({
           email,
           password,
           options: { data: { display_name: name || email.split("@")[0] } },
         });
         if (error) throw error;
-        toast.success("Account created! Welcome to TaskFlow.");
-        navigate({ to: "/" });
+        // If session is null, email confirmation is required
+        if (!signUpData.session) {
+          toast.success("Check your email and click the confirmation link, then sign in.");
+          setMode("login");
+        } else {
+          toast.success("Account created! Welcome to TaskFlow.");
+          navigate({ to: "/" });
+        }
       } else {
         const { error } = await supabase.auth.resetPasswordForEmail(email, {
           redirectTo: `${window.location.origin}/reset-password`,

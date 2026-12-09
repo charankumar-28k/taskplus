@@ -36,4 +36,11 @@ SELECT *
 FROM public.portfolio
 WHERE user_id = auth.uid();
 
+
+
+
+git remote add origin https://github.com/charankumar-28k/taskplus.git
+git branch -M main
+git push -u origin main
+
 */

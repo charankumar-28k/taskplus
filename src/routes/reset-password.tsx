@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { Logo } from "@/components/Logo";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -22,6 +22,35 @@ function ResetPassword() {
   const navigate = useNavigate();
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+  const [ready, setReady] = useState(false); // true once recovery session is established
+  const [invalid, setInvalid] = useState(false);
+
+  useEffect(() => {
+    // Supabase puts the recovery token in the URL hash.
+    // onAuthStateChange fires with event=PASSWORD_RECOVERY once it's exchanged.
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event) => {
+      if (event === "PASSWORD_RECOVERY") {
+        setReady(true);
+      }
+    });
+
+    // Also check if there's already an active recovery session
+    supabase.auth.getSession().then(({ data }) => {
+      if (data.session) setReady(true);
+    });
+
+    // If no hash token present at all after a short delay, mark invalid
+    const timer = setTimeout(() => {
+      if (!window.location.hash.includes("access_token") && !ready) {
+        setInvalid(true);
+      }
+    }, 3000);
+
+    return () => {
+      subscription.unsubscribe();
+      clearTimeout(timer);
+    };
+  }, []);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -47,26 +76,42 @@ function ResetPassword() {
           <Logo size={72} animated />
           <h1 className="mt-5 text-2xl font-bold text-gradient">Set a new password</h1>
         </div>
-        <form onSubmit={handleSubmit} className="glass-strong rounded-3xl p-7">
-          <Label htmlFor="pwd" className="text-foreground/80">
-            New password
-          </Label>
-          <div className="relative mt-1.5">
-            <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              id="pwd"
-              type="password"
-              required
-              minLength={6}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="glass-soft pl-9"
-            />
+
+        {invalid ? (
+          <div className="glass-strong rounded-3xl p-7 text-center space-y-4">
+            <p className="text-sm text-muted-foreground">
+              This reset link is invalid or has expired. Please request a new one.
+            </p>
+            <Button onClick={() => navigate({ to: "/auth" })} className="gradient-primary text-white w-full">
+              Back to Sign In
+            </Button>
           </div>
-          <Button type="submit" disabled={busy} className="mt-5 w-full gradient-primary text-white">
-            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Update password"}
-          </Button>
-        </form>
+        ) : !ready ? (
+          <div className="glass-strong rounded-3xl p-7 flex items-center justify-center gap-3">
+            <Loader2 className="h-5 w-5 animate-spin" />
+            <span className="text-sm text-muted-foreground">Verifying reset link…</span>
+          </div>
+        ) : (
+          <form onSubmit={handleSubmit} className="glass-strong rounded-3xl p-7">
+            <Label htmlFor="pwd" className="text-foreground/80">New password</Label>
+            <div className="relative mt-1.5">
+              <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                id="pwd"
+                type="password"
+                required
+                minLength={6}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="glass-soft pl-9"
+                placeholder="New password (min 6 chars)"
+              />
+            </div>
+            <Button type="submit" disabled={busy} className="mt-5 w-full gradient-primary text-white">
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Update password"}
+            </Button>
+          </form>
+        )}
       </div>
     </div>
   );
