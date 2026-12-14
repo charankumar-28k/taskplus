@@ -11,6 +11,9 @@ const env = loadEnv("development", process.cwd(), "");
 const GROQ_KEY = env.VITE_GROQ_API_KEY ?? "";
 
 export default defineConfig({
+  nitro: {
+    preset: "vercel",
+  },
   tanstackStart: {
     // Redirect TanStack Start's bundled server entry to src/server.ts (our SSR error wrapper).
     // nitro/vite builds from this
