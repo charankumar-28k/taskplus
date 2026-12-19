@@ -594,17 +594,15 @@ const CATEGORY_META: {
 ];
 
 // ── Groq LLM fetch ────────────────────────────────────────────────────────────
-const GROQ_KEY = import.meta.env.VITE_GROQ_API_KEY as string;
-
 async function fetchLLMQuestions(topic: string): Promise<Q[]> {
-  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+  const res = await fetch("/api/groq/openai/v1/chat/completions", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "Authorization": `Bearer ${GROQ_KEY}`,
     },
     body: JSON.stringify({
-      model: "llama3-8b-8192",
+      model: "openai/gpt-oss-20b",
+      reasoning_effort: "low",
       messages: [
         {
           role: "user",
@@ -612,7 +610,7 @@ async function fetchLLMQuestions(topic: string): Promise<Q[]> {
         },
       ],
       temperature: 0.7,
-      max_tokens: 2048,
+      max_tokens: 4096,
     }),
   });
   if (!res.ok) {
@@ -623,7 +621,21 @@ async function fetchLLMQuestions(topic: string): Promise<Q[]> {
   const text: string = data.choices?.[0]?.message?.content ?? "";
   const match = text.match(/\[[\s\S]*\]/);
   if (!match) throw new Error("Could not parse questions from AI response");
-  return JSON.parse(match[0]) as Q[];
+  const parsed = JSON.parse(match[0]) as unknown[];
+  const valid = parsed.filter(
+    (item): item is Q =>
+      typeof item === "object" &&
+      item !== null &&
+      typeof (item as Q).q === "string" &&
+      Array.isArray((item as Q).opts) &&
+      (item as Q).opts.length === 4 &&
+      (item as Q).opts.every((o) => typeof o === "string") &&
+      typeof (item as Q).a === "number" &&
+      (item as Q).a >= 0 &&
+      (item as Q).a < 4,
+  );
+  if (valid.length === 0) throw new Error("AI returned invalid question format");
+  return valid;
 }
 
 // ── Trivia API fetch ──────────────────────────────────────────────────────────
@@ -745,8 +757,12 @@ export function QuizView() {
       setScore(0);
       setDone(false);
       scoreRef.current = 0;
-    } catch {
-      setAiError("Failed to generate questions. Try a different topic.");
+    } catch (err) {
+      setAiError(
+        err instanceof Error && err.message
+          ? `Failed to generate questions: ${err.message}`
+          : "Failed to generate questions. Try a different topic.",
+      );
     } finally {
       setLoadingAI(false);
     }
