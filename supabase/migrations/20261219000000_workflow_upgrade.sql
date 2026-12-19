@@ -1,30 +1,62 @@
 -- ============================================================
--- TaskFlow — Complete Workflow Redesign & Upgrade Migration
--- Non-destructive: safe to run on existing Supabase projects.
--- Run in: Supabase Dashboard -> SQL Editor -> Run
+-- TaskFlow — Complete Self-Contained Supabase Schema & Upgrade
+-- Works on BOTH a brand-new Supabase project AND an existing one.
+-- Safe & non-destructive (preserves existing data).
+-- Run in: Supabase Dashboard -> SQL Editor -> New Query -> Run
 -- ============================================================
 
--- ── 1. Extend public.profiles ───────────────────────────────
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- ── 0. Shared trigger helper ─────────────────────────────────
+CREATE OR REPLACE FUNCTION public.handle_updated_at()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.updated_at = now();
+  RETURN NEW;
+END;
+$$;
+
+-- ── 1. public.profiles ───────────────────────────────────────
+CREATE TABLE IF NOT EXISTS public.profiles (
+  id           uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  display_name text,
+  username     text,
+  avatar_url   text,
+  headline     text,
+  bio          text,
+  location     text,
+  website      text,
+  github       text,
+  linkedin     text,
+  last_seen_at timestamptz NOT NULL DEFAULT now(),
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  updated_at   timestamptz NOT NULL DEFAULT now()
+);
+
 ALTER TABLE public.profiles
+  ADD COLUMN IF NOT EXISTS display_name text,
   ADD COLUMN IF NOT EXISTS username text,
+  ADD COLUMN IF NOT EXISTS avatar_url text,
   ADD COLUMN IF NOT EXISTS headline text,
   ADD COLUMN IF NOT EXISTS bio text,
   ADD COLUMN IF NOT EXISTS location text,
   ADD COLUMN IF NOT EXISTS website text,
   ADD COLUMN IF NOT EXISTS github text,
   ADD COLUMN IF NOT EXISTS linkedin text,
-  ADD COLUMN IF NOT EXISTS last_seen_at timestamptz NOT NULL DEFAULT now();
+  ADD COLUMN IF NOT EXISTS last_seen_at timestamptz NOT NULL DEFAULT now(),
+  ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now(),
+  ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_username_lower
   ON public.profiles (lower(username))
   WHERE username IS NOT NULL AND length(trim(username)) > 0;
 
--- Backfill username for existing profiles without one
-UPDATE public.profiles p
-SET username = lower(regexp_replace(coalesce(p.display_name, 'user'), '[^a-zA-Z0-9_]+', '', 'g')) || '_' || substr(p.id::text, 1, 4)
-WHERE p.username IS NULL OR length(trim(p.username)) = 0;
+DROP TRIGGER IF EXISTS set_updated_at_profiles ON public.profiles;
+CREATE TRIGGER set_updated_at_profiles
+  BEFORE UPDATE ON public.profiles
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
 
--- Allow authenticated users to discover profiles safely (no emails in profiles table)
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "profiles: own row" ON public.profiles;
 DROP POLICY IF EXISTS "profiles: authenticated read" ON public.profiles;
 DROP POLICY IF EXISTS "profiles: own insert" ON public.profiles;
@@ -32,45 +64,67 @@ DROP POLICY IF EXISTS "profiles: own update" ON public.profiles;
 DROP POLICY IF EXISTS "profiles: own delete" ON public.profiles;
 
 CREATE POLICY "profiles: authenticated read" ON public.profiles
-  FOR SELECT TO authenticated
-  USING (true);
+  FOR SELECT TO authenticated USING (true);
 CREATE POLICY "profiles: own insert" ON public.profiles
-  FOR INSERT TO authenticated
-  WITH CHECK (id = auth.uid());
+  FOR INSERT TO authenticated WITH CHECK (id = auth.uid());
 CREATE POLICY "profiles: own update" ON public.profiles
-  FOR UPDATE TO authenticated
-  USING (id = auth.uid()) WITH CHECK (id = auth.uid());
+  FOR UPDATE TO authenticated USING (id = auth.uid()) WITH CHECK (id = auth.uid());
 CREATE POLICY "profiles: own delete" ON public.profiles
-  FOR DELETE TO authenticated
-  USING (id = auth.uid());
+  FOR DELETE TO authenticated USING (id = auth.uid());
 
--- Update handle_new_user() to populate username & default user_settings
-CREATE OR REPLACE FUNCTION public.handle_new_user()
-RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
-DECLARE
-  base_name text;
-  gen_username text;
-BEGIN
-  base_name := COALESCE(NEW.raw_user_meta_data->>'display_name', split_part(NEW.email, '@', 1), 'user');
-  gen_username := lower(regexp_replace(base_name, '[^a-zA-Z0-9_]+', '', 'g'));
-  IF length(gen_username) < 2 THEN
-    gen_username := 'user';
-  END IF;
-  gen_username := gen_username || '_' || substr(NEW.id::text, 1, 4);
+-- ── 2. public.tasks ──────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS public.tasks (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id     uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  title       text NOT NULL,
+  description text,
+  category    text NOT NULL DEFAULT 'Work',
+  priority    text NOT NULL DEFAULT 'Medium',
+  status      text NOT NULL DEFAULT 'Pending',
+  due_date    date,
+  is_daily    boolean NOT NULL DEFAULT false,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
 
-  INSERT INTO public.profiles (id, display_name, username)
-  VALUES (NEW.id, base_name, gen_username)
-  ON CONFLICT (id) DO NOTHING;
+ALTER TABLE public.tasks
+  ADD COLUMN IF NOT EXISTS description text,
+  ADD COLUMN IF NOT EXISTS is_daily boolean NOT NULL DEFAULT false;
 
-  INSERT INTO public.user_settings (user_id)
-  VALUES (NEW.id)
-  ON CONFLICT (user_id) DO NOTHING;
+CREATE INDEX IF NOT EXISTS idx_tasks_user_id  ON public.tasks(user_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_due_date ON public.tasks(due_date);
+CREATE INDEX IF NOT EXISTS idx_tasks_status   ON public.tasks(status);
 
-  RETURN NEW;
-END;
-$$;
+DROP TRIGGER IF EXISTS set_updated_at_tasks ON public.tasks;
+CREATE TRIGGER set_updated_at_tasks
+  BEFORE UPDATE ON public.tasks
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
 
--- ── 2. public.user_settings (Privacy, Notification, Theme) ──
+ALTER TABLE public.tasks ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "tasks: own rows" ON public.tasks;
+CREATE POLICY "tasks: own rows" ON public.tasks
+  USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+-- ── 3. public.settings & public.user_settings ────────────────
+CREATE TABLE IF NOT EXISTS public.settings (
+  user_id        uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  theme          text NOT NULL DEFAULT 'light',
+  display_name   text,
+  email_notif    boolean NOT NULL DEFAULT true,
+  daily_reminder boolean NOT NULL DEFAULT true,
+  updated_at     timestamptz NOT NULL DEFAULT now()
+);
+
+DROP TRIGGER IF EXISTS set_updated_at_settings ON public.settings;
+CREATE TRIGGER set_updated_at_settings
+  BEFORE UPDATE ON public.settings
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+ALTER TABLE public.settings ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "settings: own row" ON public.settings;
+CREATE POLICY "settings: own row" ON public.settings
+  USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
 CREATE TABLE IF NOT EXISTS public.user_settings (
   user_id               uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
   theme                 text NOT NULL DEFAULT 'light',
@@ -98,14 +152,51 @@ DROP POLICY IF EXISTS "user_settings: own row" ON public.user_settings;
 CREATE POLICY "user_settings: own row" ON public.user_settings
   USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
 
--- Backfill user_settings from existing settings/users
-INSERT INTO public.user_settings (user_id, theme, email_notif, daily_reminder)
-SELECT u.id, COALESCE(s.theme, 'light'), COALESCE(s.email_notif, true), COALESCE(s.daily_reminder, true)
-FROM auth.users u
-LEFT JOIN public.settings s ON s.user_id = u.id
-ON CONFLICT (user_id) DO NOTHING;
+-- ── 4. public.streaks ────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS public.streaks (
+  user_id    uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  days       text[] NOT NULL DEFAULT '{}',
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
 
--- ── 3. public.skills (Categorized & Deduplicated) ───────────
+DROP TRIGGER IF EXISTS set_updated_at_streaks ON public.streaks;
+CREATE TRIGGER set_updated_at_streaks
+  BEFORE UPDATE ON public.streaks
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+ALTER TABLE public.streaks ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "streaks: own row" ON public.streaks;
+CREATE POLICY "streaks: own row" ON public.streaks
+  USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+-- ── 5. public.portfolio (legacy summary + compatibility) ─────
+CREATE TABLE IF NOT EXISTS public.portfolio (
+  user_id      uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  name         text,
+  title        text,
+  bio          text,
+  location     text,
+  website      text,
+  github       text,
+  linkedin     text,
+  skills       jsonb NOT NULL DEFAULT '[]',
+  experience   jsonb NOT NULL DEFAULT '[]',
+  projects     jsonb NOT NULL DEFAULT '[]',
+  achievements jsonb NOT NULL DEFAULT '[]',
+  updated_at   timestamptz NOT NULL DEFAULT now()
+);
+
+DROP TRIGGER IF EXISTS set_updated_at_portfolio ON public.portfolio;
+CREATE TRIGGER set_updated_at_portfolio
+  BEFORE UPDATE ON public.portfolio
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+ALTER TABLE public.portfolio ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "portfolio: own row" ON public.portfolio;
+CREATE POLICY "portfolio: own row" ON public.portfolio
+  USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+-- ── 6. public.skills ─────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS public.skills (
   id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id    uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -136,7 +227,7 @@ DROP POLICY IF EXISTS "skills: own rows" ON public.skills;
 CREATE POLICY "skills: own rows" ON public.skills
   USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
 
--- ── 4. public.projects ──────────────────────────────────────
+-- ── 7. public.projects ───────────────────────────────────────
 CREATE TABLE IF NOT EXISTS public.projects (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id     uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -152,6 +243,7 @@ CREATE TABLE IF NOT EXISTS public.projects (
 );
 
 CREATE INDEX IF NOT EXISTS idx_projects_user_id ON public.projects(user_id);
+
 DROP TRIGGER IF EXISTS set_updated_at_projects ON public.projects;
 CREATE TRIGGER set_updated_at_projects
   BEFORE UPDATE ON public.projects
@@ -162,7 +254,7 @@ DROP POLICY IF EXISTS "projects: own rows" ON public.projects;
 CREATE POLICY "projects: own rows" ON public.projects
   USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
 
--- ── 5. public.experiences ───────────────────────────────────
+-- ── 8. public.experiences ────────────────────────────────────
 CREATE TABLE IF NOT EXISTS public.experiences (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id     uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -179,6 +271,7 @@ CREATE TABLE IF NOT EXISTS public.experiences (
 );
 
 CREATE INDEX IF NOT EXISTS idx_experiences_user_id ON public.experiences(user_id);
+
 DROP TRIGGER IF EXISTS set_updated_at_experiences ON public.experiences;
 CREATE TRIGGER set_updated_at_experiences
   BEFORE UPDATE ON public.experiences
@@ -189,7 +282,7 @@ DROP POLICY IF EXISTS "experiences: own rows" ON public.experiences;
 CREATE POLICY "experiences: own rows" ON public.experiences
   USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
 
--- ── 6. public.user_achievements ─────────────────────────────
+-- ── 9. public.user_achievements ──────────────────────────────
 CREATE TABLE IF NOT EXISTS public.user_achievements (
   id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id        uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -207,7 +300,7 @@ DROP POLICY IF EXISTS "user_achievements: own rows" ON public.user_achievements;
 CREATE POLICY "user_achievements: own rows" ON public.user_achievements
   USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
 
--- ── 7. Quiz Tables (quiz_questions, quiz_attempts, quiz_answers) ──
+-- ── 10. Quiz Tables ──────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS public.quiz_questions (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   category      text NOT NULL,
@@ -279,7 +372,25 @@ DROP POLICY IF EXISTS "quiz_answers: own rows" ON public.quiz_answers;
 CREATE POLICY "quiz_answers: own rows" ON public.quiz_answers
   USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
 
--- ── 8. Friends & Friend Requests ────────────────────────────
+CREATE TABLE IF NOT EXISTS public.quiz_history (
+  id       uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id  uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  category text NOT NULL,
+  topic    text,
+  score    integer NOT NULL DEFAULT 0,
+  total    integer NOT NULL DEFAULT 10,
+  date     timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_quiz_history_user_id ON public.quiz_history(user_id);
+CREATE INDEX IF NOT EXISTS idx_quiz_history_date ON public.quiz_history(date DESC);
+
+ALTER TABLE public.quiz_history ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "quiz_history: own rows" ON public.quiz_history;
+CREATE POLICY "quiz_history: own rows" ON public.quiz_history
+  USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+-- ── 11. Friends, Requests, Teams, Daily Repeat ───────────────
 CREATE TABLE IF NOT EXISTS public.friend_requests (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   sender_id   uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -290,7 +401,6 @@ CREATE TABLE IF NOT EXISTS public.friend_requests (
   CHECK (sender_id <> receiver_id)
 );
 
--- Prevent duplicate pending friend requests in either direction
 CREATE UNIQUE INDEX IF NOT EXISTS idx_friend_requests_unique_pending_pair
   ON public.friend_requests (LEAST(sender_id, receiver_id), GREATEST(sender_id, receiver_id))
   WHERE status = 'pending';
@@ -327,19 +437,171 @@ CREATE POLICY "friendships: own rows" ON public.friendships
   USING (user_id = auth.uid() OR friend_id = auth.uid())
   WITH CHECK (user_id = auth.uid());
 
--- ── 9. Extend public.notifications ──────────────────────────
+CREATE TABLE IF NOT EXISTS public.friends (
+  user_id    uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  list       jsonb NOT NULL DEFAULT '[]',
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+DROP TRIGGER IF EXISTS set_updated_at_friends ON public.friends;
+CREATE TRIGGER set_updated_at_friends
+  BEFORE UPDATE ON public.friends
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+ALTER TABLE public.friends ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "friends: own row" ON public.friends;
+CREATE POLICY "friends: own row" ON public.friends
+  USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+CREATE TABLE IF NOT EXISTS public.teams (
+  user_id    uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  list       jsonb NOT NULL DEFAULT '[]',
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+DROP TRIGGER IF EXISTS set_updated_at_teams ON public.teams;
+CREATE TRIGGER set_updated_at_teams
+  BEFORE UPDATE ON public.teams
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+ALTER TABLE public.teams ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "teams: own row" ON public.teams;
+CREATE POLICY "teams: own row" ON public.teams
+  USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+CREATE TABLE IF NOT EXISTS public.daily_repeat (
+  user_id    uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  templates  jsonb NOT NULL DEFAULT '[]',
+  last_run   timestamptz,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+DROP TRIGGER IF EXISTS set_updated_at_daily_repeat ON public.daily_repeat;
+CREATE TRIGGER set_updated_at_daily_repeat
+  BEFORE UPDATE ON public.daily_repeat
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+ALTER TABLE public.daily_repeat ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "daily_repeat: own row" ON public.daily_repeat;
+CREATE POLICY "daily_repeat: own row" ON public.daily_repeat
+  USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+-- ── 12. Notifications, Activity, Sign-In Logs ────────────────
+CREATE TABLE IF NOT EXISTS public.notifications (
+  id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id        uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  title          text NOT NULL,
+  body           text NOT NULL DEFAULT '',
+  kind           text NOT NULL DEFAULT 'notification',
+  read           boolean NOT NULL DEFAULT false,
+  action_section text,
+  metadata       jsonb NOT NULL DEFAULT '{}',
+  created_at     timestamptz NOT NULL DEFAULT now(),
+  updated_at     timestamptz NOT NULL DEFAULT now()
+);
+
 ALTER TABLE public.notifications
   ADD COLUMN IF NOT EXISTS action_section text,
   ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}';
+
+CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON public.notifications(user_id);
+
+DROP TRIGGER IF EXISTS set_updated_at_notifications ON public.notifications;
+CREATE TRIGGER set_updated_at_notifications
+  BEFORE UPDATE ON public.notifications
+  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "notifications: own rows" ON public.notifications;
+CREATE POLICY "notifications: own rows" ON public.notifications
+  USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+CREATE TABLE IF NOT EXISTS public.activity (
+  id      uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  kind    text NOT NULL,
+  detail  jsonb NOT NULL DEFAULT '{}',
+  ts      timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_activity_user_id ON public.activity(user_id);
+CREATE INDEX IF NOT EXISTS idx_activity_ts      ON public.activity(ts DESC);
+ALTER TABLE public.activity ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "activity: own rows" ON public.activity;
+CREATE POLICY "activity: own rows" ON public.activity
+  USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+CREATE TABLE IF NOT EXISTS public.sign_in_logs (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id      uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  email        text NOT NULL,
+  signed_in_at timestamptz NOT NULL DEFAULT now(),
+  ip_address   text,
+  user_agent   text
+);
+CREATE INDEX IF NOT EXISTS idx_sign_in_logs_user_id ON public.sign_in_logs(user_id);
+CREATE INDEX IF NOT EXISTS idx_sign_in_logs_at      ON public.sign_in_logs(signed_in_at DESC);
+ALTER TABLE public.sign_in_logs ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "sign_in_logs: own rows" ON public.sign_in_logs;
+CREATE POLICY "sign_in_logs: own rows" ON public.sign_in_logs
+  USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+-- ── 13. Auto-create Profile & Settings on Sign-up + Backfill ─
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE
+  base_name text;
+  gen_username text;
+BEGIN
+  base_name := COALESCE(NEW.raw_user_meta_data->>'display_name', split_part(NEW.email, '@', 1), 'user');
+  gen_username := lower(regexp_replace(base_name, '[^a-zA-Z0-9_]+', '', 'g'));
+  IF length(gen_username) < 2 THEN
+    gen_username := 'user';
+  END IF;
+  gen_username := gen_username || '_' || substr(NEW.id::text, 1, 4);
+
+  INSERT INTO public.profiles (id, display_name, username)
+  VALUES (NEW.id, base_name, gen_username)
+  ON CONFLICT (id) DO NOTHING;
+
+  INSERT INTO public.user_settings (user_id)
+  VALUES (NEW.id)
+  ON CONFLICT (user_id) DO NOTHING;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+CREATE TRIGGER on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+
+-- Backfill any existing auth.users into profiles & user_settings
+INSERT INTO public.profiles (id, display_name, username)
+SELECT
+  u.id,
+  COALESCE(u.raw_user_meta_data->>'display_name', split_part(u.email, '@', 1), 'User'),
+  lower(regexp_replace(COALESCE(u.raw_user_meta_data->>'display_name', split_part(u.email, '@', 1), 'user'), '[^a-zA-Z0-9_]+', '', 'g')) || '_' || substr(u.id::text, 1, 4)
+FROM auth.users u
+ON CONFLICT (id) DO NOTHING;
+
+UPDATE public.profiles p
+SET username = lower(regexp_replace(coalesce(p.display_name, 'user'), '[^a-zA-Z0-9_]+', '', 'g')) || '_' || substr(p.id::text, 1, 4)
+WHERE p.username IS NULL OR length(trim(p.username)) = 0;
+
+INSERT INTO public.user_settings (user_id, theme, email_notif, daily_reminder)
+SELECT u.id, COALESCE(s.theme, 'light'), COALESCE(s.email_notif, true), COALESCE(s.daily_reminder, true)
+FROM auth.users u
+LEFT JOIN public.settings s ON s.user_id = u.id
+ON CONFLICT (user_id) DO NOTHING;
+
+-- ── 14. Enable Realtime ──────────────────────────────────────
+DO $$ BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.tasks;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 DO $$ BEGIN
   ALTER PUBLICATION supabase_realtime ADD TABLE public.notifications;
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
--- ── 10. Transactional Social & Privacy RPCs ─────────────────
+-- ── 15. Transactional Social & Privacy RPCs ──────────────────
 
--- 10a. Search discoverable users without exposing private emails
 CREATE OR REPLACE FUNCTION public.search_discoverable_users(query_text text)
 RETURNS TABLE (
   id uuid,
@@ -398,7 +660,6 @@ LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
   LIMIT 25;
 $$;
 
--- 10b. Send friend request atomically + create receiver notification
 CREATE OR REPLACE FUNCTION public.send_friend_request(target_user_id uuid)
 RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
@@ -453,7 +714,6 @@ BEGIN
 END;
 $$;
 
--- 10c. Respond to friend request atomically (accept / reject / cancel)
 CREATE OR REPLACE FUNCTION public.respond_friend_request(request_id uuid, action text)
 RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
@@ -501,7 +761,6 @@ BEGIN
 END;
 $$;
 
--- 10d. Remove friend atomically (both sides)
 CREATE OR REPLACE FUNCTION public.remove_friend(target_friend_id uuid)
 RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
@@ -515,7 +774,6 @@ BEGIN
 END;
 $$;
 
--- 10e. Privacy-aware friend profile view (never exposes private email or hidden quiz records)
 CREATE OR REPLACE FUNCTION public.get_friend_profile(target_user_id uuid)
 RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
@@ -616,7 +874,6 @@ BEGIN
 END;
 $$;
 
--- 10f. Friends Social Activity Feed (respects privacy flags)
 CREATE OR REPLACE FUNCTION public.get_friends_social_feed()
 RETURNS jsonb
 LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
@@ -677,7 +934,6 @@ LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
   FROM (SELECT * FROM events ORDER BY occurred_at DESC LIMIT 30) e;
 $$;
 
--- 10g. Friend Progress Comparison (respects privacy flags)
 CREATE OR REPLACE FUNCTION public.get_friends_comparison()
 RETURNS jsonb
 LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
@@ -706,3 +962,15 @@ LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
   JOIN public.profiles p ON p.id = tu.uid
   LEFT JOIN public.user_settings us ON us.user_id = tu.uid;
 $$;
+
+-- ── 16. Schema & Function Permissions ────────────────────────
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO authenticated;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO authenticated;
+GRANT EXECUTE ON FUNCTION public.search_discoverable_users(text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.send_friend_request(uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.respond_friend_request(uuid, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.remove_friend(uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_friend_profile(uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_friends_social_feed() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_friends_comparison() TO authenticated;
