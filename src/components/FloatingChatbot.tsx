@@ -1,47 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { MessageCircle, X, Send, Loader2, Trash2, Minus } from "lucide-react";
-
-type Message = { role: "user" | "assistant"; content: string };
-
-const GROQ_URL = "/api/groq/openai/v1/chat/completions";
-
-const SYSTEM_PROMPT = `You are an expert AI tutor and doubt-solving assistant. You help students with:
-- Academic questions (Math, Science, History, etc.)
-- Programming doubts (Java, Python, JavaScript, etc.)
-- Aptitude and reasoning problems
-- Explaining quiz answers and concepts
-- Step-by-step solutions with examples
-
-Keep answers clear, concise, and educational. Use bullet points and code blocks where helpful.`;
-
-async function askGroq(messages: Message[]): Promise<string> {
-  const res = await fetch(GROQ_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: "openai/gpt-oss-20b",
-      messages: [
-        { role: "system", content: SYSTEM_PROMPT },
-        ...messages.map((m) => ({ role: m.role, content: m.content })),
-      ],
-      temperature: 0.7,
-      max_tokens: 1024,
-    }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error((err as any)?.error?.message ?? `API error ${res.status}`);
-  }
-  const data = await res.json();
-  return data.choices?.[0]?.message?.content ?? "Sorry, I couldn't generate a response.";
-}
+import { callGroqChat, type AiChatMessage } from "@/lib/api/ai";
 
 export function FloatingChatbot() {
   const [open, setOpen] = useState(false);
   const [minimized, setMinimized] = useState(false);
-  const [messages, setMessages] = useState<Message[]>([]);
+  const [messages, setMessages] = useState<AiChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -60,12 +24,12 @@ export function FloatingChatbot() {
   async function send() {
     const text = input.trim();
     if (!text || loading) return;
-    const newMessages: Message[] = [...messages, { role: "user", content: text }];
+    const newMessages: AiChatMessage[] = [...messages, { role: "user", content: text }];
     setMessages(newMessages);
     setInput("");
     setLoading(true);
     try {
-      const reply = await askGroq(newMessages);
+      const reply = await callGroqChat(newMessages);
       setMessages((prev) => [...prev, { role: "assistant", content: reply }]);
     } catch (err) {
       setMessages((prev) => [
@@ -89,7 +53,6 @@ export function FloatingChatbot() {
 
   return (
     <>
-      {/* Floating button */}
       {!open && (
         <button
           onClick={() => {
@@ -97,7 +60,8 @@ export function FloatingChatbot() {
             setMinimized(false);
           }}
           title="Ask AI"
-          className="fixed bottom-6 right-6 z-50 flex h-14 w-14 items-center justify-center rounded-full gradient-primary text-white shadow-2xl hover:scale-110 active:scale-95 transition-transform"
+          aria-label="Open AI Assistant"
+          className="fixed bottom-20 right-4 md:bottom-6 md:right-6 z-40 flex h-13 w-13 md:h-14 md:w-14 items-center justify-center rounded-full gradient-primary text-white shadow-2xl hover:scale-110 active:scale-95 transition-transform"
         >
           <MessageCircle className="h-6 w-6" />
           <span className="absolute -top-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-green-400 text-[9px] font-bold text-white">
@@ -106,19 +70,12 @@ export function FloatingChatbot() {
         </button>
       )}
 
-      {/* Chat window */}
       {open && (
         <div
-          className={`fixed bottom-6 right-6 z-50 flex flex-col rounded-3xl shadow-2xl transition-all duration-300 ${
-            minimized ? "h-14 w-72" : "h-[520px] w-[360px] sm:w-[400px]"
+          className={`fixed bottom-20 right-3 left-3 sm:left-auto sm:right-6 md:bottom-6 z-50 flex flex-col rounded-3xl shadow-2xl transition-all duration-300 glass-strong ${
+            minimized ? "h-14 sm:w-72" : "h-[480px] sm:h-[520px] sm:w-[390px]"
           }`}
-          style={{
-            background: "rgba(255,255,255,0.75)",
-            backdropFilter: "blur(24px)",
-            border: "1px solid rgba(255,255,255,0.5)",
-          }}
         >
-          {/* Header */}
           <div className="flex items-center gap-3 px-4 py-3 rounded-t-3xl gradient-primary text-white shrink-0">
             <div className="flex h-8 w-8 items-center justify-center rounded-full bg-white/20">
               <MessageCircle className="h-4 w-4" />
@@ -134,6 +91,7 @@ export function FloatingChatbot() {
             </div>
             <button
               onClick={() => setMinimized((v) => !v)}
+              aria-label="Minimize chat"
               className="rounded-lg p-1.5 hover:bg-white/20 transition"
             >
               <Minus className="h-4 w-4" />
@@ -143,6 +101,7 @@ export function FloatingChatbot() {
                 setOpen(false);
                 setMinimized(false);
               }}
+              aria-label="Close chat"
               className="rounded-lg p-1.5 hover:bg-white/20 transition"
             >
               <X className="h-4 w-4" />
@@ -151,14 +110,13 @@ export function FloatingChatbot() {
 
           {!minimized && (
             <>
-              {/* Messages */}
               <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3">
                 {messages.length === 0 && (
                   <div className="text-center text-sm text-muted-foreground py-8 space-y-2">
                     <p className="text-2xl">🤖</p>
                     <p className="font-medium">Hi! I'm your AI tutor.</p>
                     <p className="text-xs">
-                      Ask me anything — Java, aptitude, GK, concepts, quiz explanations…
+                      Ask about Java, quiz answers, skill roadmaps, or project descriptions.
                     </p>
                   </div>
                 )}
@@ -171,7 +129,7 @@ export function FloatingChatbot() {
                       className={`max-w-[85%] rounded-2xl px-3 py-2 text-sm whitespace-pre-wrap ${
                         m.role === "user"
                           ? "gradient-primary text-white rounded-br-sm"
-                          : "bg-white/60 text-foreground rounded-bl-sm border border-white/50"
+                          : "glass rounded-bl-sm"
                       }`}
                     >
                       {m.content}
@@ -180,7 +138,7 @@ export function FloatingChatbot() {
                 ))}
                 {loading && (
                   <div className="flex justify-start">
-                    <div className="bg-white/60 border border-white/50 rounded-2xl rounded-bl-sm px-4 py-3 flex items-center gap-2">
+                    <div className="glass rounded-2xl rounded-bl-sm px-4 py-3 flex items-center gap-2">
                       <Loader2 className="h-4 w-4 animate-spin text-primary" />
                       <span className="text-xs text-muted-foreground">Thinking…</span>
                     </div>
@@ -189,7 +147,6 @@ export function FloatingChatbot() {
                 <div ref={bottomRef} />
               </div>
 
-              {/* Clear button */}
               {messages.length > 0 && (
                 <div className="px-4 pb-1 flex justify-end">
                   <button
@@ -201,9 +158,8 @@ export function FloatingChatbot() {
                 </div>
               )}
 
-              {/* Input */}
               <div className="px-3 pb-3 shrink-0">
-                <div className="flex items-center gap-2 rounded-2xl bg-white/60 border border-white/50 px-3 py-2">
+                <div className="flex items-center gap-2 rounded-2xl glass px-3 py-2">
                   <input
                     ref={inputRef}
                     value={input}

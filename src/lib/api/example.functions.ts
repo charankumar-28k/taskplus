@@ -8,8 +8,8 @@ import { getServerConfig } from "../config.server";
 // @/integrations/supabase/auth-middleware (which now wraps Firebase).
 
 export const getGreeting = createServerFn({ method: "POST" })
-  .inputValidator(z.object({ name: z.string().min(1) }))
-  .handler(async ({ data }) => {
+  .validator((data: unknown) => z.object({ name: z.string().min(1) }).parse(data))
+  .handler(async ({ data }: { data: { name: string } }) => {
     const config = getServerConfig();
     return {
       greeting: `Hello, ${data.name}!`,
